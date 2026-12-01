@@ -19,7 +19,9 @@ them over network ADB. It verifies the release metadata, SHA-256 checksum,
 application identity, ABI and pinned signing certificate before any panel is
 modified, and restores the Home-app assignment afterwards.
 
-Sources: GitHub Releases, or a locally staged release directory.
+Sources: GitHub Releases, or a locally staged release directory. It also tells
+the integration which release is newest, from an hourly cache that **Check now**
+bypasses (at most once a minute).
 
 ### NSPanel Companion Talkback
 

@@ -12,6 +12,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 # Overridable so the module can be imported in tests without touching /data.
 DATA = Path(os.environ.get("NSPANEL_UPDATER_DATA", "/data"))
@@ -29,8 +30,15 @@ LOCK = threading.Lock()
 # GitHub allows sixty unauthenticated requests an hour from one address —
 # answering from here keeps a poll every few minutes as cheap as one a day,
 # and keeps a badge on screen while the internet is briefly away.
+#
+# `found_at` is when `value` was learned; `tried` is when GitHub was last
+# asked, whatever it said; `reset` is when GitHub said its limit comes back,
+# while it is refusing.
 LATEST_TTL = 3600.0
-LATEST: dict = {"at": 0.0, "value": None, "error": ""}
+# However often somebody presses "Check now", GitHub is asked at most this
+# often. The allowance is shared with everything else in the house.
+MIN_CHECK_INTERVAL = 60.0
+LATEST: dict = {"at": 0.0, "value": None, "error": "", "tried": 0.0, "reset": None}
 
 
 def read_json(path: Path, fallback: dict) -> dict:
@@ -88,8 +96,34 @@ def startup_lines() -> list[str]:
     ]
 
 
-def latest_release(now: float | None = None) -> dict:
+def clock(moment: float) -> str:
+    return time.strftime("%H:%M", time.localtime(moment))
+
+
+def latest_answer(note: str = "") -> dict:
+    """The cached answer, with when it was asked for and what went wrong.
+
+    Call with LOCK held.
+    """
+    answer = {
+        "latest": LATEST["value"],
+        "checked_at": LATEST["tried"] or None,
+        "found_at": LATEST["at"] or None,
+        "error": LATEST["error"],
+        "retry_after": LATEST["reset"],
+    }
+    if note:
+        answer["note"] = note
+    return answer
+
+
+def latest_release(now: float | None = None, refresh: bool = False) -> dict:
     """What is published for the configured channel, from cache when fresh.
+
+    `refresh` is somebody pressing "Check now": it skips the hour, but not the
+    minute — GitHub is asked at most once a minute however it is called, and
+    not at all while it has said its limit is used up, since asking then only
+    gets the same refusal.
 
     Never raises: a check that runs on a timer must not turn a lost internet
     connection into an error someone has to dismiss. A failed look keeps the
@@ -98,28 +132,65 @@ def latest_release(now: float | None = None) -> dict:
     """
     moment = time.time() if now is None else now
     with LOCK:
+        if LATEST["reset"] and moment >= LATEST["reset"]:
+            LATEST["reset"] = None
+        if LATEST["reset"]:
+            return latest_answer(
+                f"Not asked again: GitHub's limit comes back at {clock(LATEST['reset'])}"
+                if refresh else ""
+            )
+        since = moment - LATEST["tried"]
+        if since < MIN_CHECK_INTERVAL:
+            return latest_answer(
+                f"GitHub was asked {max(0, int(since))} s ago; "
+                f"it can be asked again in {int(MIN_CHECK_INTERVAL - since) + 1} s"
+                if refresh else ""
+            )
         fresh = LATEST["value"] is not None and moment - LATEST["at"] < LATEST_TTL
-        if fresh:
-            return {"latest": LATEST["value"], "checked_at": LATEST["at"], "error": ""}
+        if fresh and not refresh:
+            return latest_answer()
+        # Claimed before asking, so two callers at once make one request.
+        LATEST["tried"] = moment
     settings = options()
     repository = str(settings.get("repository") or "hestiaworks/nspanel-companion-app")
     channel = str(settings.get("channel") or "stable")
-    code, stdout, stderr = run_tool(
-        ["latest", "--repository", repository, "--channel", channel], 60,
-    )
+    try:
+        code, stdout, stderr = run_tool(
+            ["latest", "--repository", repository, "--channel", channel], 60,
+        )
+    except Exception as error:  # noqa: BLE001 - a timeout must not escape
+        code, stdout, stderr = 2, "", str(error) or "The check timed out"
+    if code == 3:
+        try:
+            reset = int(json.loads(stdout).get("reset") or 0) or None
+        except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+            reset = None
+        with LOCK:
+            LATEST["reset"] = reset
+            LATEST["error"] = (
+                f"GitHub's limit for this network is used up; try again after {clock(reset)}"
+                if reset else "GitHub's limit for this network is used up; try again later"
+            )
+            return latest_answer()
     if code:
         with LOCK:
-            LATEST["error"] = stderr or stdout or "Could not reach GitHub"
-            return {"latest": LATEST["value"], "checked_at": LATEST["at"], "error": LATEST["error"]}
+            LATEST["error"] = plain(stderr or stdout) or "Could not reach GitHub"
+            return latest_answer()
     try:
         value = json.loads(stdout)
     except json.JSONDecodeError:
         with LOCK:
             LATEST["error"] = "Release metadata could not be read"
-            return {"latest": LATEST["value"], "checked_at": LATEST["at"], "error": LATEST["error"]}
+            return latest_answer()
     with LOCK:
         LATEST.update({"at": moment, "value": value, "error": ""})
-        return {"latest": value, "checked_at": moment, "error": ""}
+        return latest_answer()
+
+
+def plain(message: str) -> str:
+    """The tool's last line, without its "Error: " prefix."""
+    lines = [line for line in message.strip().splitlines() if line.strip()]
+    return lines[-1].removeprefix("Error: ").strip() if lines else ""
 
 
 def run_tool(arguments: list[str], timeout: int) -> tuple[int, str, str]:
@@ -171,11 +242,13 @@ class Handler(BaseHTTPRequestHandler):
                 "id": STATE["id"], "name": STATE["name"], "code": PAIR_CODE,
             })
             return
-        if self.path == "/api/latest":
+        url = urlsplit(self.path)
+        if url.path == "/api/latest":
             if not self.authorized():
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return
-            self.send_json(HTTPStatus.OK, latest_release())
+            refresh = parse_qs(url.query).get("refresh", [""])[-1] in {"1", "true", "yes"}
+            self.send_json(HTTPStatus.OK, latest_release(refresh=refresh))
             return
         if self.path == "/api/status":
             self.send_json(HTTPStatus.OK, {

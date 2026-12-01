@@ -262,6 +262,122 @@ class LatestReleaseCacheTest(unittest.TestCase):
             self.assertIn("Could not resolve host", answer["error"])
 
 
+class CheckNowTest(unittest.TestCase):
+    """"Check now": skip the hour, never the minute, and say why plainly.
+
+    The owner saw 1.9.0 offered while 1.9.1 was out, because the hour-long
+    cache had no way round it and a GitHub refusal kept the old answer
+    without saying so.
+    """
+
+    RELEASE = json.dumps({"version": "1.9.1", "version_code": 1090199})
+
+    def server(self, data: str):
+        (Path(data) / "options.json").write_text(json.dumps({"channel": "stable"}))
+        module = load_server(data)
+        module.STATE["token"] = "t"
+        return module
+
+    def counting(self, server, answer):
+        calls = []
+
+        def tool(arguments, timeout):
+            calls.append(arguments)
+            return answer()
+
+        server.run_tool = tool
+        return calls
+
+    def test_refresh_asks_github_inside_the_hour(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            calls = self.counting(server, lambda: (0, self.RELEASE, ""))
+            server.latest_release(now=1_000.0)
+            answer = server.latest_release(now=1_000.0 + 120, refresh=True)
+            self.assertEqual(2, len(calls))
+            self.assertEqual(1_120.0, answer["checked_at"])
+            self.assertEqual(1_120.0, answer["found_at"])
+            self.assertEqual("", answer["error"])
+
+    def test_refresh_inside_a_minute_answers_from_cache_and_says_so(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            calls = self.counting(server, lambda: (0, self.RELEASE, ""))
+            server.latest_release(now=1_000.0, refresh=True)
+            answer = server.latest_release(now=1_030.0, refresh=True)
+            self.assertEqual(1, len(calls))
+            self.assertEqual("1.9.1", answer["latest"]["version"])
+            self.assertEqual(1_000.0, answer["checked_at"])
+            self.assertIn("30 s ago", answer["note"])
+
+    def test_every_answer_carries_checked_at_and_error(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            self.counting(server, lambda: (0, self.RELEASE, ""))
+            for answer in (
+                server.latest_release(now=1_000.0),
+                server.latest_release(now=1_010.0),
+                server.latest_release(now=1_020.0, refresh=True),
+            ):
+                self.assertIn("checked_at", answer)
+                self.assertIn("error", answer)
+
+    def test_a_failed_look_is_not_repeated_every_poll(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            calls = self.counting(server, lambda: (2, "", "Error: Could not resolve host"))
+            server.latest_release(now=1_000.0)
+            answer = server.latest_release(now=1_010.0)
+            self.assertEqual(1, len(calls))
+            self.assertEqual("Could not resolve host", answer["error"])
+
+    def test_rate_limit_says_when_to_try_again_and_keeps_the_old_answer(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            self.counting(server, lambda: (0, self.RELEASE, ""))
+            server.latest_release(now=1_000.0)
+            reset = 1_000 + 2_400
+            calls = self.counting(server, lambda: (
+                3, json.dumps({"rate_limited": True, "reset": reset}),
+                "Error: GitHub's limit for this network is used up",
+            ))
+            answer = server.latest_release(now=1_200.0, refresh=True)
+            self.assertEqual("1.9.1", answer["latest"]["version"])
+            self.assertEqual(1_000.0, answer["found_at"])
+            self.assertEqual(1_200.0, answer["checked_at"])
+            self.assertEqual(reset, answer["retry_after"])
+            self.assertEqual(
+                f"GitHub's limit for this network is used up; try again after {server.clock(reset)}",
+                answer["error"],
+            )
+            # Asking again before the reset would only earn the same refusal.
+            later = server.latest_release(now=1_500.0, refresh=True)
+            self.assertEqual(1, len(calls))
+            self.assertIn("comes back at", later["note"])
+            self.assertEqual(answer["error"], later["error"])
+            # After it, GitHub is asked again.
+            server.latest_release(now=reset + 1.0, refresh=True)
+            self.assertEqual(2, len(calls))
+
+    def test_the_endpoint_takes_refresh_and_requires_the_token(self):
+        with tempfile.TemporaryDirectory() as data:
+            server = self.server(data)
+            calls = self.counting(server, lambda: (0, self.RELEASE, ""))
+            with running(server) as base:
+                request = urllib.request.Request(
+                    f"{base}/api/latest?refresh=1", headers={"Authorization": "Bearer t"},
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    first = json.loads(response.read())
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    second = json.loads(response.read())
+                status, _ = get(f"{base}/api/latest?refresh=1")
+            self.assertEqual(1, len(calls))
+            self.assertEqual("1.9.1", first["latest"]["version"])
+            self.assertIn("note", second)
+            self.assertEqual(401, status)
+
+
 class OptionsFreshnessTest(unittest.TestCase):
     """Changing an add-on option in the UI must take effect.
 

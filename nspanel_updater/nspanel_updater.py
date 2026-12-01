@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 PACKAGE = "dev.hacompanion.panel"
@@ -195,10 +196,52 @@ def discover(subnet: str) -> list[dict]:
     return devices
 
 
+class RateLimited(RuntimeError):
+    """GitHub refused because this network has used up its requests.
+
+    Sixty an hour without a token, counted per public address — so the whole
+    house shares them, and a browser on the same connection spends them too.
+    `reset` is when GitHub says the allowance comes back, as a Unix time.
+    """
+
+    def __init__(self, reset: int | None) -> None:
+        self.reset = reset
+        when = time.strftime("%H:%M", time.localtime(reset)) if reset else "a while"
+        super().__init__(f"GitHub's limit for this network is used up; try again after {when}")
+
+
+def rate_limit_reset(error: HTTPError, now: float | None = None) -> int | None:
+    """When a refusal says the limit comes back, or None if it is not one.
+
+    GitHub sends the X-RateLimit headers on every API answer, so their mere
+    presence proves nothing: a 403 is a rate limit only when the remaining
+    count is zero, or when GitHub says how long to wait.
+    """
+    if error.code not in (403, 429):
+        return None
+    headers = error.headers or {}
+    remaining = headers.get("X-RateLimit-Remaining")
+    reset = headers.get("X-RateLimit-Reset")
+    retry_after = headers.get("Retry-After")
+    if remaining != "0" and not retry_after and error.code != 429:
+        return None
+    if reset and reset.isdigit():
+        return int(reset)
+    if retry_after and retry_after.isdigit():
+        return int((time.time() if now is None else now) + int(retry_after))
+    return 0
+
+
 def fetch_json(url: str) -> object:
     request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "nspanel-updater"})
-    with urlopen(request, timeout=30) as response:
-        return json.loads(response.read(256 * 1024))
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.loads(response.read(256 * 1024))
+    except HTTPError as error:
+        reset = rate_limit_reset(error)
+        if reset is not None:
+            raise RateLimited(reset or None) from error
+        raise RuntimeError(f"GitHub answered {error.code} {error.reason}") from error
 
 
 def published_release(repository: str, channel: str) -> tuple[dict, dict]:
@@ -483,6 +526,12 @@ def main() -> int:
                 args.set_home,
             ))
         return 0
+    except RateLimited as error:
+        # Exit 3 and a machine-readable reset on stdout, so the API can say
+        # when to try again in the reader's own clock.
+        print(json.dumps({"rate_limited": True, "reset": error.reset}))
+        print(f"Error: {error}", file=__import__("sys").stderr)
+        return 3
     except Exception as error:
         print(f"Error: {error}", file=__import__("sys").stderr)
         return 2

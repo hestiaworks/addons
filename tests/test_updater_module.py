@@ -215,3 +215,56 @@ class DiscoveryReachTest(unittest.TestCase):
         self.assertEqual("14:3f:a6:00:00:04", addresses["192.0.2.221:5555"]["mac"])
         self.assertEqual("88:12:ac:00:00:02", addresses["192.0.2.6:5555"]["mac"])
 
+
+
+class RateLimitTest(unittest.TestCase):
+    """A GitHub refusal is told apart from any other failure."""
+
+    def error(self, code: int, headers: dict):
+        from email.message import Message
+        from urllib.error import HTTPError
+        message = Message()
+        for key, value in headers.items():
+            message[key] = value
+        return HTTPError("https://api.github.com/x", code, "rate limit exceeded", message, None)
+
+    def test_a_used_up_limit_reports_when_it_comes_back(self):
+        error = self.error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"})
+        self.assertEqual(1800000000, updater.rate_limit_reset(error))
+
+    def test_a_403_with_requests_left_is_not_a_rate_limit(self):
+        error = self.error(403, {"X-RateLimit-Remaining": "41", "X-RateLimit-Reset": "1800000000"})
+        self.assertIsNone(updater.rate_limit_reset(error))
+
+    def test_a_secondary_limit_uses_retry_after(self):
+        error = self.error(429, {"Retry-After": "60"})
+        self.assertEqual(1060, updater.rate_limit_reset(error, now=1000.0))
+
+    def test_fetch_raises_rate_limited_with_its_reset(self):
+        error = self.error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"})
+        with patch.object(updater, "urlopen", side_effect=error):
+            with self.assertRaises(updater.RateLimited) as raised:
+                updater.fetch_json("https://api.github.com/repos/o/r/releases")
+        self.assertEqual(1800000000, raised.exception.reset)
+        self.assertIn("limit for this network is used up", str(raised.exception))
+
+    def test_another_refusal_is_its_error_text(self):
+        with patch.object(updater, "urlopen", side_effect=self.error(404, {})):
+            with self.assertRaises(RuntimeError) as raised:
+                updater.fetch_json("https://api.github.com/repos/o/r/releases")
+        self.assertNotIsInstance(raised.exception, updater.RateLimited)
+        self.assertIn("404", str(raised.exception))
+
+    def test_the_latest_command_exits_3_with_the_reset_for_the_api(self):
+        import contextlib
+        import io
+        import json
+        error = self.error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"})
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(updater, "urlopen", side_effect=error), \
+                patch.object(sys, "argv", ["nspanel_updater.py", "latest"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = updater.main()
+        self.assertEqual(3, code)
+        self.assertEqual({"rate_limited": True, "reset": 1800000000}, json.loads(out.getvalue()))
+        self.assertIn("used up", err.getvalue())

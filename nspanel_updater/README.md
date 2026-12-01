@@ -12,3 +12,8 @@ Only devices identified as an existing NSPanel Companion installation or a
 probable NSPanel are eligible for installation. Every update requires an
 explicit confirmation in the Home Assistant UI.
 
+The latest published release is looked up on GitHub at most once an hour, and
+the integration's **Check now** asks again straight away — but never more than
+once a minute, since GitHub allows sixty unauthenticated requests an hour per
+network and the whole house shares them. When GitHub refuses, the last answer
+stays on screen with the reason beside it, including when the limit comes back.
